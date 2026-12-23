@@ -141,6 +141,16 @@ class Blend(unittest.TestCase):
         self.assertFalse(info["gated"])
         self.assertTrue(np.array_equal(out, x_new))
 
+    def test_clean_prefix_has_no_noise_in_the_padding(self):
+        # Training pads the clean actions with zeros; the runtime refuses references with anything else there.
+        sched, rng = rtc.schedule("clean", 10), np.random.default_rng(3)
+        z, x0 = rng.standard_normal((50, 32)).astype(np.float32), rng.standard_normal((15, 4)).astype(np.float32)
+        x, _ = rtc.denoise(lambda s, x: rng.standard_normal(x.shape).astype(np.float32), z, sched, x0)
+        for state in (rtc.initial(z, x0, sched), x):
+            self.assertFalse(state[:15, 4:].any())
+            np.testing.assert_array_equal(state[:15, :4], x0)
+            self.assertTrue((state[15:] != 0).all())
+
     def test_clean_prefix_equals_anchor_every_step(self):
         sched = rtc.schedule("clean", 10)
         v = linear_velocity(np.float32(-0.5))

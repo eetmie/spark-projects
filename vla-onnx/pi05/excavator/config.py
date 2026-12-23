@@ -16,6 +16,7 @@ contract and must build this prompt per step.
 import dataclasses
 import os
 import pathlib
+from typing import ClassVar
 
 import numpy as np
 from typing_extensions import override
@@ -32,6 +33,11 @@ import rtc_model
 
 PI05_BASE = "gs://openpi-assets/checkpoints/pi05_base/params"
 DATASET = os.environ.get("KAIVURI_DATASET", "digging_native_640_simple")
+CAMERAS = ("base_0_rgb", "left_wrist_0_rgb")  # the third slot is a masked zero picture
+# Prompt tokens a batch is padded to. OpenPI pads pi0.5 prompts to 200; ours have 30-32 ("Task: ...,
+# State: 131 87 200;\nAction: "). Padding is masked, so this changes the speed only. A longer prompt
+# would be cut short: check_prompt_length stops that before training starts.
+PROMPT_TOKENS = 48
 
 
 @dataclasses.dataclass(frozen=True)
@@ -65,8 +71,25 @@ class ExcavatorOutputs(_transforms.DataTransformFn):
 
 
 @dataclasses.dataclass(frozen=True)
+class RequireBlackBars(_transforms.DataTransformFn):
+    """With `image_token_rows` the model never sees the other rows of patches: refuse pictures that have
+    anything but padding there (another aspect ratio than 4:3)."""
+
+    rows: tuple[int, int]
+
+    def __call__(self, data: dict) -> dict:
+        first, end = (14 * r for r in self.rows)
+        for name in CAMERAS:
+            image = np.asarray(data["image"][name])
+            if image.dtype != np.uint8 or image.shape != (224, 224, 3) or image[:first].any() or image[end:].any():
+                raise ValueError(f"{name}: {image.dtype} {image.shape} has more than padding outside rows {first}-{end - 1}")
+        return data
+
+
+@dataclasses.dataclass(frozen=True)
 class ExcavatorDataConfig(_config.DataConfigFactory):
     action_dim: int = 4
+    state_names: ClassVar[tuple[str, ...]] = ("lift", "tilt", "scoop")
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> _config.DataConfig:
@@ -87,11 +110,14 @@ class ExcavatorDataConfig(_config.DataConfigFactory):
             inputs=[ExcavatorInputs(model_type=model_config.model_type)],
             outputs=[ExcavatorOutputs(action_dim=self.action_dim)],
         )
+        model_transforms = _config.ModelTransformFactory()(model_config)
+        if rows := getattr(model_config, "image_token_rows", None):
+            model_transforms = model_transforms.push(inputs=[RequireBlackBars(tuple(rows))])
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack,
             data_transforms=data_transforms,
-            model_transforms=_config.ModelTransformFactory()(model_config),
+            model_transforms=model_transforms,
             action_sequence_keys=("action",),
         )
 
@@ -122,16 +148,32 @@ def _excavator(name: str, model, **overrides) -> _config.TrainConfig:
     return _config.TrainConfig(**kw)
 
 
+RTC = rtc_model.Pi0RTCConfig(
+    pi05=True, action_horizon=50, discrete_state_input=True, rtc_max_delay=20, max_token_len=PROMPT_TOKENS, used_images=CAMERAS
+)
+
 CONFIGS = [
     _excavator("pi05_excavator", pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=True)),
     # Training-time RTC (rtc_model.py). Same parameters as pi05_excavator, so it starts from
     # pi05_base or from a plain excavator checkpoint (--weight-loader.params-path). Its norm
     # stats live under its own config name: run norm-stats for it once.
-    _excavator(
-        "pi05_excavator_rtc",
-        rtc_model.Pi0RTCConfig(pi05=True, action_horizon=50, discrete_state_input=True, rtc_max_delay=20),
-    ),
+    _excavator("pi05_excavator_rtc", RTC),
+    # The same without the black bars above and below the 4:3 pictures in the language model's prefix:
+    # 192 instead of 256 tokens per camera. The exporter reads the rows from here; the robot's runtime must support `image_tokens`.
+    _excavator("pi05_excavator_rtc192", dataclasses.replace(RTC, image_token_rows=(2, 14))),
 ]
+
+
+def check_prompt_length(cfg: _config.TrainConfig, tasks: list[str]) -> int:
+    """Tokens of the longest prompt any joint angles can give; exits if training would cut it."""
+    from openpi.models.tokenizer import PaligemmaTokenizer
+
+    tokenizer, dims = PaligemmaTokenizer(1024), len(ExcavatorDataConfig.state_names)
+    states = [np.full(dims, x) for x in (-2.0, 0.99)]  # bin -1 (below q01) and three-digit bins
+    longest = max(int(tokenizer.tokenize(task, state)[1].sum()) for task in tasks for state in states)
+    if longest > cfg.model.max_token_len:
+        raise SystemExit(f"prompts need {longest} tokens but are padded to {cfg.model.max_token_len} (PROMPT_TOKENS)")
+    return longest
 
 
 def register() -> None:

@@ -120,7 +120,84 @@ def test_delay_distributions():
     assert np.all(np.asarray(rtc_model.sample_delay(rng, 5, 0, "uniform")) == 0)
 
 
+THIRD_MASKED = {"base_0_rgb": True, "left_wrist_0_rgb": True, "right_wrist_0_rgb": False}
+
+
+def batch_like_ours(b=2, tokens=16, filled=9):
+    """Random pictures, the third camera masked, a prompt of `filled` tokens padded to `tokens`."""
+    obs = small().fake_obs(b)
+    keys = jax.random.split(jax.random.key(20), 4)
+    images = {k: jax.random.uniform(r, (b, 224, 224, 3), minval=-1, maxval=1) for k, r in zip(THIRD_MASKED, keys)}
+    prompt = jnp.zeros((b, tokens), jnp.int32).at[:, :filled].set(jax.random.randint(keys[3], (b, filled), 1, 200))
+    return obs.replace(
+        images=images, image_masks={k: jnp.full((b,), v) for k, v in THIRD_MASKED.items()}, tokenized_prompt=prompt,
+        tokenized_prompt_mask=jnp.broadcast_to(jnp.arange(tokens) < filled, (b, tokens))
+    ), jax.random.normal(jax.random.key(21), (b, H, 32))
+
+
+def with_settings(model, **settings):
+    """The same weights in a model built with other speed settings."""
+    return nnx.merge(nnx.graphdef(small(**settings).create(jax.random.key(0))), nnx.state(model))
+
+
+@pytest.mark.parametrize("settings", [
+    {"used_images": ("base_0_rgb", "left_wrist_0_rgb")},
+    {"vision_remat": "dots_saveable", "language_remat": "dots_with_no_batch_dims_saveable"},
+    {"language_remat": "off"},
+])
+def test_speed_settings_change_neither_loss_nor_gradients(model, settings):
+    obs, act = batch_like_ours()
+    grad = nnx.value_and_grad(lambda m, o: jnp.mean(m.compute_loss(jax.random.key(22), o, act, train=True)))
+    loss, g = grad(model, obs)
+    fast_loss, fast_g = grad(with_settings(model, **settings), obs)
+    np.testing.assert_allclose(loss, fast_loss, rtol=1e-5)
+    for a, b in zip(jax.tree.leaves(g), jax.tree.leaves(fast_g), strict=True):
+        np.testing.assert_allclose(a, b, rtol=0, atol=1e-4 * max(1e-3, float(jnp.abs(a).max())))
+
+
+def test_prompt_padding_length_does_not_matter(model):
+    short, act = batch_like_ours(tokens=12)
+    long, _ = batch_like_ours(tokens=40)
+    np.testing.assert_array_equal(short.tokenized_prompt[:, :9], long.tokenized_prompt[:, :9])
+    a, b = (model.compute_loss(jax.random.key(23), o, act, train=False) for o in (short, long))
+    np.testing.assert_allclose(a, b, rtol=1e-5)
+
+
+def test_image_token_rows(model):
+    obs, act = batch_like_ours()
+    # The kept tokens are the stock ones, bit for bit: rows 2-13 of each picture, then the prompt.
+    two = {"used_images": ("base_0_rgb", "left_wrist_0_rgb")}
+    full = with_settings(model, **two).embed_prefix(obs)
+    bars = with_settings(model, image_token_rows=(2, 14), **two)
+    short = bars.embed_prefix(obs)
+    assert short[0].shape[1] == 2 * 192 + 16
+    for a, b in zip(full, short, strict=True):
+        a, b = (np.moveaxis(np.asarray(x), -1 if x.ndim == 1 else 1, 0) for x in (a, b))
+        np.testing.assert_array_equal(np.concatenate([a[32:224], a[288:480], a[512:]]), b)
+    out = bars.sample_actions(None, obs, num_steps=2, noise=act, action_prefix=act, delay=3)
+    assert out.shape == act.shape and np.isfinite(out).all()
+
+
+def test_black_bars_are_required():
+    import config
+
+    check = config.RequireBlackBars((2, 14))
+    good = np.zeros((224, 224, 3), np.uint8)
+    good[28:196] = 200
+    data = {"image": {"base_0_rgb": good, "left_wrist_0_rgb": good}}
+    assert check(data) is data
+    for row in (0, 27, 196, 223):
+        bad = good.copy()
+        bad[row, 5] = 1
+        with pytest.raises(ValueError):
+            check({"image": {"base_0_rgb": good, "left_wrist_0_rgb": bad}})
+
+
 def test_config_guards():
+    with pytest.raises(ValueError):
+        small(image_token_rows=(14, 2))
+    with pytest.raises(ValueError):
+        small(used_images=("cam1",))
     with pytest.raises(ValueError):
         small(rtc_max_delay=H)
     with pytest.raises(ValueError):

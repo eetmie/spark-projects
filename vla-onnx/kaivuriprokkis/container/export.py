@@ -42,7 +42,7 @@ import rtc  # noqa: E402
 
 IMAGE_KEYS = ["base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"]
 DATASET_CAMERAS = ("observation.images.cam1", "observation.images.cam2")
-IMAGE_TOKENS = 256
+PATCH_ROWS = 16  # patch rows and columns of a 224x224 picture
 HIDDEN = 2048
 MAX_POSITIONS = 2048
 
@@ -114,7 +114,8 @@ def main(argv=None):
     ap.add_argument("--rtc-time-threshold", type=float, default=0.3)
     ap.add_argument("--rtc-beta", type=float, default=0.5, help="correlation shrinkage of the reference")
     ap.add_argument("--rtc-stability-limit", type=float, default=1.0)
-    ap.add_argument("--rtc-max-rows", type=int, default=25, help="largest anchor the bundle declares")
+    ap.add_argument("--rtc-max-rows", type=int,
+                    help="largest anchor the bundle declares (default: the config's rtc_max_delay, else 25)")
     a = ap.parse_args(argv)
     out = a.out.resolve()
     if out.exists() and any(out.iterdir()):
@@ -144,6 +145,13 @@ def main(argv=None):
     if cfg.paligemma_variant != "gemma_2b" or cfg.action_expert_variant != "gemma_300m":
         raise SystemExit("templates support gemma_2b with gemma_300m")
     horizon, width, steps = cfg.action_horizon, cfg.action_dim, a.num_steps
+    rows = tuple(getattr(cfg, "image_token_rows", None) or (0, PATCH_ROWS))
+    image_tokens = (rows[1] - rows[0]) * PATCH_ROWS  # per camera
+    trained_prefix = getattr(cfg, "rtc_max_delay", None)
+    if a.rtc_max_rows is None:
+        a.rtc_max_rows = trained_prefix or 25
+    if a.row_time and a.rtc_max_rows > (trained_prefix or 0):
+        raise SystemExit(f"--rtc-max-rows {a.rtc_max_rows}: the model was trained with prefixes of up to {trained_prefix} rows")
     data = train.data.create(train.assets_dirs, cfg)
     if not data.use_quantile_norm:
         raise SystemExit("the runtime implements OpenPI quantile normalization only")
@@ -173,6 +181,12 @@ def main(argv=None):
     if unexpected or any("embed_tokens" not in k for k in missing):
         raise SystemExit(f"checkpoint does not match the model: missing={missing}, unexpected={unexpected}")
     model.float().eval().cuda()
+    if image_tokens != PATCH_ROWS**2:
+        # As Pi0RTC.embed_prefix: vision encodes every patch, the language model gets the rows with picture. The hook
+        # is part of the norm module, so the stock policy, the split vision_tail and its ONNX trace all have it.
+        kept = slice(rows[0] * PATCH_ROWS, rows[1] * PATCH_ROWS)
+        model.paligemma_with_expert.paligemma.model.vision_tower.vision_model.post_layernorm.register_forward_hook(
+            lambda module, inputs, output: output[:, kept])
 
     # ── 1. stock FP32 references on real frames ───────────────────────────────
     norm_in = transforms.Normalize(stats, use_quantiles=True)
@@ -227,7 +241,7 @@ def main(argv=None):
     torch.cuda.empty_cache()
 
     prompt_capacity = prompt.capacity(tasks, state_dim)
-    capacity = 2 * IMAGE_TOKENS + prompt_capacity
+    capacity = 2 * image_tokens + prompt_capacity
     if prompt_capacity > cfg.max_token_len or capacity + horizon >= MAX_POSITIONS:
         raise SystemExit(f"prompt capacity {prompt_capacity} / prefix {capacity} too large")
 
@@ -303,7 +317,8 @@ def main(argv=None):
             ids = torch.from_numpy(fx["tokens"].reshape(-1)[fx["token_mask"].reshape(-1)].astype(np.int64)).cuda()[None]
             # FP16 embedding x sqrt(2048) rounded to FP16, then widened for the FP32 stream.
             parts.append((language.embed_tokens(ids) * (HIDDEN ** 0.5)).float())
-            n_valid = 2 * IMAGE_TOKENS + ids.shape[1]
+            assert all(p.shape[1] == image_tokens for p in parts[:2]), "image tokens"
+            n_valid = 2 * image_tokens + ids.shape[1]
             assert n_valid <= capacity, ("prefix capacity exceeded", n_valid, capacity)
             parts.append(torch.zeros((1, capacity - n_valid, HIDDEN), dtype=torch.float32, device="cuda"))
             hidden = torch.cat(parts, dim=1)
@@ -397,13 +412,16 @@ def main(argv=None):
         c = {"fixture": i, "task": fx["task"], "prompt_tokens": int(fx["token_mask"].sum()),
              "fp16_vs_stock_fp32": metric(fp16[None], fx["actions"]),
              "fp16_vs_stock_fp32_robot": metric(robot, fx["actions_robot"])}
-        assert c["fp16_vs_stock_fp32"]["finite"] and c["fp16_vs_stock_fp32"]["cosine"] >= 0.999, c
+        m = c["fp16_vs_stock_fp32"]
+        assert m["finite"] and m["cosine"] >= 0.999, c
+        # jetson-orin-nano-vla's one parity rule (bench/parity.py, 6fe48e9): recorded there too, not enforced.
+        c["status"] = "PASS" if m["cosine"] >= 0.9999 and m["max_abs"] <= 0.01 * m["range"] else "FAIL"
         comparisons.append(c)
         fx.update(fp16_actions_normalized=fp16[None], fp16_actions_robot=robot,
                   fp16_velocities=extra["velocities"], fp16_action_steps=extra["steps"])
         np.savez_compressed(out / "fixtures" / f"fixture_{i}.npz",
                             **{k: (np.asarray(v) if k == "task" else v) for k, v in fx.items()})
-        print("fixture", i, "FP16 split vs stock FP32", json.dumps(c["fp16_vs_stock_fp32"]), flush=True)
+        print("fixture", i, c["status"], "FP16 split vs stock FP32", json.dumps(c["fp16_vs_stock_fp32"]), flush=True)
 
     # ── 3. templates, weights, tables ─────────────────────────────────────────
     action_inputs = ["hidden", "mask", "cos", "sin", "prefix_k", "prefix_v", "mod_in", "mod_post"]
@@ -488,6 +506,7 @@ def main(argv=None):
         if a.row_time:
             clean, info_c = denoise(kv, pad, z, sched=sched_c, x0=x0, row_time=True)
             assert np.array_equal(clean[:a.rtc_rows, :dims], x0), "Mode C prefix is not the anchor"
+            assert not clean[:a.rtc_rows, dims:].any(), "Mode C prefix has noise in the padding dims"
             arrays.update(clean=clean, clean_steps=info_c["steps"])
             entry["clean"] = rtc.join_metrics(clean, previous, a.rtc_elapsed, a.rtc_rows, dims, switch_row)
         np.savez_compressed(out / entry["file"], **arrays)
@@ -510,6 +529,8 @@ def main(argv=None):
                      "revision": os.environ.get("KP_EXPORTER_REVISION", "unknown"), "stock_precision": "float32"},
         "checkpoint_sha256": lock["converted_checkpoint_sha256"],
         "image_keys": IMAGE_KEYS, "valid_cameras": 2, "image_slots": 3, "valid_camera_compute_only": True,
+        # Absent means all 256 tokens per camera (every bundle before this field).
+        **({"image_tokens": image_tokens, "image_token_rows": list(rows)} if image_tokens != PATCH_ROWS**2 else {}),
         "layout": "compact", "prefix_tokens": capacity, "prompt_capacity": prompt_capacity,
         "packing": f"Keep every valid prefix token in order; masked padding at the tail to static capacity {capacity}.",
         "action_horizon": horizon, "action_dim": width, "robot_action_dim": robot_dim, "state_dim": state_dim,

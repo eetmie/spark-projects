@@ -16,11 +16,29 @@ takes the original path, so plain configs and checkpoints are unaffected. The ex
 
 Delay d is drawn from {0..rtc_max_delay} (inclusive), uniform or with exponentially
 decreasing weights (the paper's simulation setting).
+
+Three settings only make training faster; parameters and loss stay those of the stock computation
+(tests/test_rtc_model.py):
+- `used_images`: OpenPI always encodes three pictures and carries 3 x 256 tokens, although the third
+  camera of the excavator is a masked zero picture. Masked tokens are neither attended to nor counted
+  in the positions, so leaving that camera out changes nothing. It must be masked in every sample
+  (config.ExcavatorInputs).
+- `vision_remat`, `language_remat`: which intermediate results stay in memory for the backward pass
+  instead of being computed again. Names from jax.checkpoint_policies ("nothing_saveable" is
+  OpenPI's), or for the language model "off" to keep everything.
+
+One more does change what the model computes, so it must be the same in training, export and runtime:
+- `image_token_rows` (first, end): keep only these rows of the 16x16 patch grid. A 4:3 picture fills
+  168 of 224 pixel rows, so patch rows 0, 1, 14 and 15 are black bars, 128 of 512 image tokens. The
+  vision network still encodes all 256 patches; the bars' tokens are left out of the language model's
+  prefix. (Leaving them out before the vision network was 7 % worse on held-out takes after 120 steps.)
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import functools
 from typing import Literal
 
 import einops
@@ -28,12 +46,14 @@ import flax.linen as nn
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from typing_extensions import override
 
 from openpi.models import gemma as _gemma
 from openpi.models import model as _model
 from openpi.models import pi0 as _pi0
 from openpi.models import pi0_config
+from openpi.models import siglip as _siglip
 from openpi.shared import array_typing as at
 
 CLEAN_TIME = 0.0  # OpenPI convention: t = 1 noise, t = 0 actions
@@ -70,6 +90,41 @@ def install_row_rmsnorm() -> None:
     _gemma.RMSNorm = RowRMSNorm
 
 
+class RematModule(_gemma.Module):
+    """gemma.Module with a choice of what the backward pass recomputes. Same parameters."""
+
+    remat_policy: str = "nothing_saveable"
+
+    def setup(self):
+        block = _gemma.Block
+        if self.remat_policy != "off":
+            block = nn.remat(block, prevent_cse=False, static_argnums=(5,),
+                             policy=getattr(jax.checkpoint_policies, self.remat_policy))
+        self.embedder = _gemma.Embedder(
+            vocab_size=_gemma.PALIGEMMA_VOCAB_SIZE, embed_dim=self.configs[0].width, name="embedder"
+        )
+        self.layers = nn.scan(
+            block,
+            variable_axes={"params": 0},
+            split_rngs={"params": True, "dropout": True},
+            in_axes=(0, nn.broadcast, nn.broadcast, nn.broadcast, nn.broadcast),
+            length=self.configs[0].depth,
+        )(configs=self.configs, dropout=self.dropout, dropout_bdims=self.dropout_bdims)
+        self.final_norms = [_gemma.RMSNorm(name=_gemma._name("final_norm", i)) for i in range(len(self.configs))]
+
+
+@contextlib.contextmanager
+def _networks(config: Pi0RTCConfig):
+    """Pi0.__init__ builds its two networks from these module attributes, without our settings."""
+    stock = _gemma.Module, _siglip.Module
+    _gemma.Module = functools.partial(RematModule, remat_policy=config.language_remat)
+    _siglip.Module = functools.partial(stock[1], remat_policy=config.vision_remat)
+    try:
+        yield
+    finally:
+        _gemma.Module, _siglip.Module = stock
+
+
 def sample_delay(rng, batch: int, max_delay: int, dist: str) -> jax.Array:
     """[batch] int32 in {0..max_delay}."""
     if max_delay == 0:
@@ -92,9 +147,17 @@ def prefix_mask(delay: jax.Array, horizon: int) -> jax.Array:
 class Pi0RTCConfig(pi0_config.Pi0Config):
     rtc_max_delay: int = 20  # rows; >= the runtime's largest committed prefix (latency x fps)
     rtc_delay_dist: Literal["uniform", "exp"] = "uniform"
+    used_images: tuple[str, ...] | None = None  # None: all three, as stock
+    vision_remat: str = "nothing_saveable"
+    language_remat: str = "nothing_saveable"
+    image_token_rows: tuple[int, int] | None = None  # None: all 16 rows of patches, as stock
 
     def __post_init__(self):
         super().__post_init__()
+        if self.image_token_rows is not None and not 0 <= self.image_token_rows[0] < self.image_token_rows[1] <= 16:
+            raise ValueError(f"image_token_rows {self.image_token_rows}: (first, end) of 16 rows")
+        if self.used_images is not None and not set(self.used_images) <= set(_model.IMAGE_KEYS):
+            raise ValueError(f"used_images {self.used_images}: choose from {_model.IMAGE_KEYS}")
         if not self.pi05:
             raise ValueError("training-time RTC is implemented for pi0.5 (AdaRMS time) only")
         if not 0 <= self.rtc_max_delay < self.action_horizon:
@@ -103,7 +166,8 @@ class Pi0RTCConfig(pi0_config.Pi0Config):
     @override
     def create(self, rng: at.KeyArrayLike) -> "Pi0RTC":
         install_row_rmsnorm()
-        return Pi0RTC(self, rngs=nnx.Rngs(rng))
+        with _networks(self):
+            return Pi0RTC(self, rngs=nnx.Rngs(rng))
 
 
 class Pi0RTC(_pi0.Pi0):
@@ -111,6 +175,23 @@ class Pi0RTC(_pi0.Pi0):
         super().__init__(config, rngs)
         self.rtc_max_delay = config.rtc_max_delay
         self.rtc_delay_dist = config.rtc_delay_dist
+        self.used_images = config.used_images
+        self.image_token_rows = config.image_token_rows
+
+    def embed_prefix(self, obs):
+        if self.used_images is not None:
+            obs = obs.replace(
+                images={k: obs.images[k] for k in self.used_images},
+                image_masks={k: obs.image_masks[k] for k in self.used_images},
+            )
+        tokens, mask, ar_mask = super().embed_prefix(obs)
+        if self.image_token_rows is not None:
+            first, end = (16 * row for row in self.image_token_rows)
+            images = 256 * len(obs.images)
+            kept = [np.arange(v + first, v + end) for v in range(0, images, 256)]
+            keep = np.concatenate([*kept, np.arange(images, tokens.shape[1])])
+            tokens, mask, ar_mask = tokens[:, keep], mask[:, keep], ar_mask[keep]
+        return tokens, mask, ar_mask
 
     def embed_suffix(self, obs, noisy_actions, timestep):
         """`timestep` [B] (stock) or [B, H] (per row). Per row returns adarms_cond [B, H, emb]."""
@@ -136,7 +217,9 @@ class Pi0RTC(_pi0.Pi0):
     @override
     def compute_loss(self, rng, observation, actions, *, train: bool = False):
         preprocess_rng, noise_rng, time_rng, delay_rng = jax.random.split(rng, 4)
-        observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
+        observation = _model.preprocess_observation(
+            preprocess_rng, observation, train=train, image_keys=self.used_images or _model.IMAGE_KEYS
+        )
 
         b, h = actions.shape[0], actions.shape[1]
         noise = jax.random.normal(noise_rng, actions.shape)

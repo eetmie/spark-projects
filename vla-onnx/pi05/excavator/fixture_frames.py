@@ -5,6 +5,7 @@
 One npz per call: frame_<i>/<policy input key> arrays in the excavator policy's input format
 (observation/cam1, observation/cam2 uint8 HxWx3, observation/state) plus prompt and the source
 dataset index. Frames are spread evenly over the dataset, so every task is covered when present.
+Pictures smaller than the robot's 640x480 are enlarged to it, so the fixtures cover its resize.
 """
 
 import argparse
@@ -13,9 +14,11 @@ import pathlib
 import sys
 
 import numpy as np
+from PIL import Image
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+ROBOT_SIZE = (640, 480)
 import spark_env  # noqa: E402, F401
 import config  # noqa: E402
 
@@ -38,7 +41,10 @@ for i, index in enumerate(indices):
     item = ds[int(index)]
     for key in ("cam1", "cam2"):
         img = np.asarray(item[f"observation.images.{key}"])
-        arrays[f"frame_{i}/observation/{key}"] = (img.transpose(1, 2, 0) * 255).round().astype(np.uint8)
+        img = (img.transpose(1, 2, 0) * 255).round().astype(np.uint8)
+        if img.shape[0] < ROBOT_SIZE[1]:  # a small training set (from_sim); the robot's own resize must be tested
+            img = np.asarray(Image.fromarray(img).resize(ROBOT_SIZE, Image.BICUBIC))
+        arrays[f"frame_{i}/observation/{key}"] = img
     arrays[f"frame_{i}/observation/state"] = np.asarray(item["observation.state"], np.float32)
     arrays[f"frame_{i}/prompt"] = np.asarray(item["task"])
     arrays[f"frame_{i}/index"] = np.asarray(index)

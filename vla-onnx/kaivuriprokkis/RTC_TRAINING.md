@@ -99,6 +99,43 @@ bit-exact with stock). `Pi0RTC.sample_actions(..., action_prefix=[B,H,32], delay
 reference sampler. With `delay=None` it is OpenPI's. The exporter's `rtc.py` "clean" mode is
 the board-side oracle of the same loop.
 
+### Speed, and simulator recordings (2026-12-23)
+
+Seconds per step at batch 32 on the GB10, `pi05_excavator_rtc` from pi05_base (`run.py bench`):
+
+| | s/step | device memory | what the model learns |
+|---|---|---|---|
+| as before: 3 camera slots, 200 prompt tokens | 17.1 | 76 GB | |
+| `used_images`: masked third camera not computed | 11.5 | 72 GB | same (loss within 0.005 % in FP32) |
+| + `max_token_len` 48 (longest prompt is 32) | **9.4** | 71 GB | same (loss within 0.02 % in FP32) |
+| + `pi05_excavator_rtc192`: black bars left out of the language prefix, 192 tokens per camera | **7.3-7.8** (trainer log) | | **changed input**, needs a runtime with `image_tokens` |
+| bars left out before the vision network (dropped, see below) | 7.5 | 70 GB | changed input |
+| the same + `BENCH_FREEZE=vision` / `language` | 6.1 / 5.0 | 63 / 31 GB | changed: those weights stay at pi05_base |
+| 48 tokens, remat keeping activations (vision / vision + language) | 10.3 / 12.1 | 84 / 109 GB | same, but slower |
+
+- 192 against 256 tokens: held-out loss after 120 steps from pi05_base (batch 16, 36 takes, 1024 frames of 12
+  held-out takes, one seed, standard error over takes): +1.2 % (0.8 %) with the cut after vision, +6.7 % (1.4 %)
+  with the cut before it.
+- XLA's Triton Gemm crashes this JAX's compiler ("Unsupported conversion from bf16 to f16"), so the flag in
+  `spark_env.py` stays.
+- 5 instead of 10 denoising steps on a 150-step test checkpoint, 256 held-out frames, command units: mean difference
+  0.021, largest 0.29; mean error to the recorded commands 0.198 with 5 and 0.210 with 10
+  (`excavator/denoise_steps.py`). Repeat it on a trained checkpoint.
+
+```bash
+# On the machine with the recording (LeRobot v3 rows + raw pictures): 224x168 H.264, ~2 MB per 1000 frames
+python -m vla_common.dataset.from_sim encode --dataset REC/lerobot --frames REC_FRAMES --work TMP --push HOST:INCOMING --sent sent.json
+# On the Spark: any number of the arrived episodes becomes a v2.1 set; INCOMING/val holds 12 held-out takes
+python -m vla_common.dataset.from_sim finalize INCOMING/train --dst $HF_LEROBOT_HOME/NAME
+export KAIVURI_DATASET=NAME
+$PY excavator/run.py norm-stats --config-name CONFIG           # seconds; same numbers as OpenPI's script
+$PY excavator/memguard.py --floor-gb 8 -- $PY excavator/run.py train CONFIG --exp-name EXP --num-train-steps 10000 \
+  --lr-schedule.decay-steps 10000 --save-interval 1000 --keep-period 1000
+HELDOUT_DATASET=VAL HELDOUT_OUT=a.npz $PY excavator/run.py heldout CONFIG --exp-name x --num-train-steps 0 \
+  --weight-loader.params-path checkpoints/CONFIG/EXP/STEP/params          # loss on held-out takes
+$PY excavator/check_export.py BUNDLE checkpoints/CONFIG/EXP/STEP --config CONFIG    # Mode C references against JAX
+```
+
 ## GR00T N1.7
 
 ```bash
@@ -367,7 +404,8 @@ Observation->plan 285/296/303 ms (p50/p99/max).
 1. **Delay distribution.** `uniform(0..12)` trains every d equally, but the board commits ~10-12
    rows. A re-train could weight d around the measured latency, or raise d_max to ~15 for slack.
 2. **pi0.5 exporter references with a prefix.** The exporter's stock references use OpenPI's
-   PyTorch model. Mode C fixtures need the same per-row change there, or JAX references.
+   PyTorch model, without a prefix. `pi05/excavator/check_export.py` compares the Mode C
+   fixtures with the JAX model instead (2026-12-23).
 3. **Correlated noise.** This is optional and only matters for Mode A inpainting
    (`host/action_stats.py` has Σ). Both trainers sample i.i.d. noise.
 4. **The experiment.** Train plain and RTC on the same data (`digging_native_640_simple` first)

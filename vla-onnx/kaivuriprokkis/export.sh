@@ -45,6 +45,7 @@ log "container"
 docker build -q --iidfile "$WORK/image-id" "$HERE/container"
 RUN=(docker run --rm --gpus all --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp
      -e OPENPI_DATA_HOME=/work/cache -e HF_HOME=/work/hf-cache -e PI05_CONFIG_DIR=/cfg -e PI05_CONFIG="$CONFIG"
+     -e KAIVURI_DATASET  # names the checkpoint's assets/ folder; config.py's default when unset
      -e PI05_EXPORT_DIR=/pi05 -e KP_EXPORTER_REVISION="$REVISION" -e PI05_SOURCE_STEP="$STEP"
      -e PYTHONPATH=/opt/openpi/src:/opt/openpi/packages/openpi-client/src
      -v "$HERE:/kp:ro" -v "$PI05/export:/pi05:ro" -v "$PI05/excavator:/cfg:ro" -v "$STEP:/step:ro"
