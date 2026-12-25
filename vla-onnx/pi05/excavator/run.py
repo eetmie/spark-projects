@@ -28,7 +28,7 @@ OPENPI = HERE.parent / "third_party" / "openpi"
 SCRIPTS = {"train": OPENPI / "scripts/train.py", "norm-stats": HERE / "norm_stats.py", "bench": HERE / "bench.py",
            "heldout": HERE / "heldout.py"}
 
-if sys.argv[1:2] == ["train"] and sys.argv[2:3] == ["pi05_excavator_rtc192"]:
+if sys.argv[1:2] == ["train"] and sys.argv[2:3] in (["pi05_excavator_rtc192"], ["pi05_excavator_map192"]):
     # One block of GPU memory, reserved at the start: ran 11 h without a refusal (spark_env.py). Its step needs less
     # scratch memory than the other configs, which do not fit EMA into BFC.
     os.environ.setdefault("XLA_PYTHON_CLIENT_ALLOCATOR", "bfc")

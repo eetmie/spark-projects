@@ -163,6 +163,45 @@ def darken(rng: jax.Array, images: dict[str, jax.Array], share: float) -> dict[s
     return out
 
 
+MAP_UNKNOWN = 8  # grey values under this mean "height not known": known ones are 16 to 240 (12 cm = 112)
+MAP_SHIFT, MAP_HOLES, MAP_CELL = 4.7, 0.1, 3.5  # grey values (5 mm); largest share of cells lost; pixels per cell
+
+
+def change_map(rng: jax.Array, image: jax.Array) -> jax.Array:
+    """A height map as another moment of the real robot could give it: all heights shifted together (standard deviation
+    5 mm) and up to a tenth of its cells unknown. `image` is the picture before OpenPI's own changes, in [-1, 1]:
+    those turn it and alter its brightness, which is the height."""
+    shift_rng, share_rng, hole_rng = jax.random.split(rng, 3)
+    b, h, w = image.shape[:3]
+    grey = (image[..., :1] + 1) * 127.5
+    shift = MAP_SHIFT * jax.random.normal(shift_rng, (b, 1, 1, 1))
+    lost = jax.random.uniform(share_rng, (b, 1, 1), maxval=MAP_HOLES)
+    cells = jax.random.uniform(hole_rng, (b, int(h / MAP_CELL), int(w / MAP_CELL))) < lost
+    rows, columns = ((np.arange(n) / MAP_CELL).astype(int) for n in (h, w))
+    known = (grey >= MAP_UNKNOWN) & ~cells[:, rows][:, :, columns][..., None]
+    grey = jnp.where(known, jnp.clip(grey + shift, 16, 240), 0.0)
+    return jnp.repeat(grey / 127.5 - 1, 3, axis=-1)
+
+
+def hide(rng: jax.Array, images: dict[str, jax.Array], camera: str, camera_share: float, map_name: str, map_share: float):
+    """In `camera_share` of the samples something is in front of the camera (one grey, brighter to one side, over all of
+    the picture or a part of it) and in `map_share` others the map is missing, so neither can be relied on alone."""
+    pick, where, grey_rng, slope_rng = jax.random.split(rng, 4)
+    image = images[camera]
+    b, h, w = image.shape[:3]
+    draw = jax.random.uniform(pick, (b, 1, 1, 1))
+    low, high = jnp.sort(jax.random.uniform(where, (2, b, 2), minval=-0.5, maxval=1.5), axis=0)  # half reach over an edge
+    y, x = jnp.arange(h)[None, :, None] / h, jnp.arange(w)[None, None, :] / w
+    inside = (y >= low[:, 0, None, None]) & (y < high[:, 0, None, None]) & (x >= low[:, 1, None, None]) & (x < high[:, 1, None, None])
+    covered = inside[..., None] | (draw < camera_share / 2)  # half of them: the whole picture
+    slope = jax.random.uniform(slope_rng, (b, 2, 1, 1), minval=-60, maxval=60)
+    cover = jax.random.uniform(grey_rng, (b, 1, 1), maxval=200) + slope[:, 0] * (y - 0.5) + slope[:, 1] * (x - 0.5)
+    cover = jnp.clip(cover, 0, 255)[..., None] / 127.5 - 1
+    bars = (image == -1).all(axis=(2, 3), keepdims=True)
+    return {**images, camera: jnp.where((draw < camera_share) & covered & ~bars, cover, image),
+            map_name: jnp.where(draw > 1 - map_share, -1.0, images[map_name])}
+
+
 @dataclasses.dataclass(frozen=True)
 class Pi0RTCConfig(pi0_config.Pi0Config):
     rtc_max_delay: int = 20  # rows; >= the runtime's largest committed prefix (latency x fps)
@@ -172,6 +211,9 @@ class Pi0RTCConfig(pi0_config.Pi0Config):
     language_remat: str = "nothing_saveable"
     image_token_rows: tuple[int, int] | None = None  # None: all 16 rows of patches, as stock
     dark_share: float = 0.0  # share of the training samples shown as in a dark room, see darken()
+    map_image: str | None = None  # this picture is a height map, not a camera: change_map() instead of OpenPI's changes
+    camera_hidden: float = 0.0  # with map_image: share of the samples with the camera covered, see hide()
+    map_hidden: float = 0.0  # with map_image: share of the samples without the map
 
     def __post_init__(self):
         super().__post_init__()
@@ -179,6 +221,10 @@ class Pi0RTCConfig(pi0_config.Pi0Config):
             raise ValueError(f"image_token_rows {self.image_token_rows}: (first, end) of 16 rows")
         if self.used_images is not None and not set(self.used_images) <= set(_model.IMAGE_KEYS):
             raise ValueError(f"used_images {self.used_images}: choose from {_model.IMAGE_KEYS}")
+        if self.map_image is not None and (len(self.used_images or ()) != 2 or self.map_image not in self.used_images):
+            raise ValueError(f"map_image {self.map_image}: needs used_images with it and one camera")
+        if self.map_image is None and (self.camera_hidden or self.map_hidden):
+            raise ValueError("camera_hidden and map_hidden need map_image")
         if not self.pi05:
             raise ValueError("training-time RTC is implemented for pi0.5 (AdaRMS time) only")
         if not 0 <= self.rtc_max_delay < self.action_horizon:
@@ -199,6 +245,7 @@ class Pi0RTC(_pi0.Pi0):
         self.used_images = config.used_images
         self.image_token_rows = config.image_token_rows
         self.dark_share = config.dark_share
+        self.map_image, self.camera_hidden, self.map_hidden = config.map_image, config.camera_hidden, config.map_hidden
 
     def embed_prefix(self, obs):
         if self.used_images is not None:
@@ -239,12 +286,19 @@ class Pi0RTC(_pi0.Pi0):
     @override
     def compute_loss(self, rng, observation, actions, *, train: bool = False):
         preprocess_rng, noise_rng, time_rng, delay_rng = jax.random.split(rng, 4)
+        recorded = observation.images
         observation = _model.preprocess_observation(
             preprocess_rng, observation, train=train, image_keys=self.used_images or _model.IMAGE_KEYS
         )
         if train and self.dark_share:
             dark_rng = jax.random.fold_in(preprocess_rng, 1)
             observation = observation.replace(images=darken(dark_rng, observation.images, self.dark_share))
+        if train and self.map_image:
+            map_rng, hide_rng = (jax.random.fold_in(preprocess_rng, i) for i in (2, 3))
+            images = {**observation.images, self.map_image: change_map(map_rng, recorded[self.map_image])}
+            camera, = (k for k in images if k != self.map_image)
+            images = hide(hide_rng, images, camera, self.camera_hidden, self.map_image, self.map_hidden)
+            observation = observation.replace(images=images)
 
         b, h = actions.shape[0], actions.shape[1]
         noise = jax.random.normal(noise_rng, actions.shape)

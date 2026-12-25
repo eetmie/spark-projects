@@ -224,3 +224,39 @@ def test_dark_share_only_in_training(model):
     loss = [[m.compute_loss(jax.random.key(31), obs, act, train=t) for t in (False, True)] for m in (model, night)]
     np.testing.assert_array_equal(loss[0][0], loss[1][0])
     assert not np.array_equal(loss[0][1], loss[1][1])
+
+
+def test_change_map():
+    grey = np.zeros((300, 224, 224), np.float32)
+    grey[:, 28:196] = 128
+    grey[:, 28:98, :112] = 2  # a video's ringing around unknown cells
+    image = jnp.repeat(jnp.asarray(grey)[..., None] / 127.5 - 1, 3, axis=-1)
+    out = np.asarray((rtc_model.change_map(jax.random.key(40), image) + 1) * 127.5)
+    assert np.abs(out[:, 28:98, :112]).max() < 1e-3 and np.abs(out[:, :28]).max() < 1e-3  # unknown and bars stay 0
+    known = out[:, 98:196, :, 0].reshape(300, -1)
+    level = known.max(1)
+    assert np.allclose(np.where(known > 0, known, level[:, None]), level[:, None], atol=1e-2)  # one shift for all cells
+    assert 3.5 < level.std() < 6 and abs(level.mean() - 128) < 1.5
+    assert 0.03 < (known == 0).mean() < 0.07 and (known == 0).mean(1).max() < 0.12
+    np.testing.assert_array_equal(out[..., 0], out[..., 2])
+
+
+def test_hide():
+    images = {"cam": jnp.full((800, 32, 32, 3), 0.3).at[:, :4].set(-1.0), "map": jnp.full((800, 32, 32, 3), 0.5)}
+    out = {k: np.asarray(v) for k, v in rtc_model.hide(jax.random.key(41), images, "cam", 0.25, "map", 0.1).items()}
+    share = (out["cam"][:, 4:, :, 0] != np.float32(0.3)).mean((1, 2))
+    assert 0.09 < (share > 0.999).mean() < 0.2 and (share > 0).mean() < 0.3 and ((share > 0) & (share < 0.999)).any()
+    gone = (out["map"] == -1).all((1, 2, 3))
+    assert 0.06 < gone.mean() < 0.14 and (out["map"][~gone] == 0.5).all()
+    assert not (gone & (share > 0)).any()  # never both
+    np.testing.assert_array_equal(out["cam"][:, :4], -1.0)
+
+
+def test_map_only_changed_in_training(model):
+    obs, act = batch_like_ours()
+    names = tuple(rtc_model._model.IMAGE_KEYS[:2])
+    plain = with_settings(model, used_images=names)
+    mapped = with_settings(model, used_images=names, map_image=names[0], camera_hidden=0.5, map_hidden=0.5)
+    loss = [[m.compute_loss(jax.random.key(42), obs, act, train=t) for t in (False, True)] for m in (plain, mapped)]
+    np.testing.assert_array_equal(loss[0][0], loss[1][0])
+    assert not np.array_equal(loss[0][1], loss[1][1])

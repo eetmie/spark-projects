@@ -161,6 +161,10 @@ CONFIGS = [
     # The same without the black bars above and below the 4:3 pictures in the language model's prefix:
     # 192 instead of 256 tokens per camera. A tenth of the training pictures is darkened (the real room's light changes). The exporter reads the rows from here; the robot's runtime must support `image_tokens`.
     _excavator("pi05_excavator_rtc192", dataclasses.replace(RTC, image_token_rows=(2, 14), dark_share=0.1)),
+    # The same with the front height map in the arm camera's place (datasets of map_set.py). The cabin camera is covered in
+    # an eighth of the samples: with the pictures always good, a model has no reason to read the map (v5_strip, 2026-12-24).
+    _excavator("pi05_excavator_map192", dataclasses.replace(
+        RTC, image_token_rows=(2, 14), dark_share=0.1, map_image=CAMERAS[0], camera_hidden=0.125, map_hidden=0.05)),
 ]
 
 
