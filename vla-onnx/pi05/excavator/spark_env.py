@@ -9,6 +9,9 @@ overridable from the environment.
   left too little for a save. cuda_async (CUDA's stream-ordered pool) avoids both: pi0.5 + EMA at
   batch 32 holds 72 GB, ~40 GB stays free while training and >= 14 GB through a save.
 - 72 % cap, no preallocation. With BFC, 65 % cannot fit EMA's step and 85 % starves the host.
+- Long runs: cuda_async was refused a step's 16 GB three times, after 530 to 3000 steps with 26-59 GB free, and
+  never recovered (2026-12-24). run.py therefore trains pi05_excavator_rtc192 with BFC, 60 % preallocated, and
+  stream_save.py writes its checkpoints in pieces: 5500 steps in 11 h without a stop, >= 17 GB free.
 """
 
 import os

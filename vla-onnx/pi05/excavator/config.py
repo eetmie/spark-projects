@@ -159,8 +159,8 @@ CONFIGS = [
     # stats live under its own config name: run norm-stats for it once.
     _excavator("pi05_excavator_rtc", RTC),
     # The same without the black bars above and below the 4:3 pictures in the language model's prefix:
-    # 192 instead of 256 tokens per camera. The exporter reads the rows from here; the robot's runtime must support `image_tokens`.
-    _excavator("pi05_excavator_rtc192", dataclasses.replace(RTC, image_token_rows=(2, 14))),
+    # 192 instead of 256 tokens per camera. A tenth of the training pictures is darkened (the real room's light changes). The exporter reads the rows from here; the robot's runtime must support `image_tokens`.
+    _excavator("pi05_excavator_rtc192", dataclasses.replace(RTC, image_token_rows=(2, 14), dark_share=0.1)),
 ]
 
 

@@ -202,3 +202,25 @@ def test_config_guards():
         small(rtc_max_delay=H)
     with pytest.raises(ValueError):
         rtc_model.Pi0RTCConfig(pi05=False)
+
+
+def test_darken():
+    shape = (400, 8, 8, 3)
+    images = {"a": jnp.full(shape, 0.2).at[:, 0].set(-1.0), "b": jnp.full(shape, -0.4)}
+    out = rtc_model.darken(jax.random.key(30), images, 0.25)
+    level = {k: np.asarray((out[k][:, 1:] + 1).mean((1, 2, 3)) / (images[k][:, 1:] + 1).mean((1, 2, 3))) for k in out}
+    dark = level["a"] < 0.99
+    assert 0.18 < dark.mean() < 0.32
+    np.testing.assert_array_equal(out["a"][~dark], images["a"][~dark])  # the others are untouched
+    assert level["a"][dark].min() > 0.09 and level["a"][dark].max() < 0.72 and np.median(level["a"][dark]) < 0.4
+    np.testing.assert_allclose(level["a"][dark], level["b"][dark], atol=0.05)  # one room, one light
+    np.testing.assert_array_equal(out["a"][:, 0], -1.0)  # black bars
+    np.testing.assert_array_equal(out["a"][..., 0], out["a"][..., 2])  # grey stays grey
+
+
+def test_dark_share_only_in_training(model):
+    obs, act = batch_like_ours()
+    night = with_settings(model, dark_share=1.0)
+    loss = [[m.compute_loss(jax.random.key(31), obs, act, train=t) for t in (False, True)] for m in (model, night)]
+    np.testing.assert_array_equal(loss[0][0], loss[1][0])
+    assert not np.array_equal(loss[0][1], loss[1][1])

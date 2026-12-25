@@ -247,6 +247,10 @@ PYTHONPATH=<pytest> $PY -m pytest tests -q                                      
   `cuda_async`. EMA costs no step time (same step-20 loss with and without). Saves block ~1 s and
   finish in 10-20 s on the internal NVMe. The step-20 checkpoint is finite and moved 2.4e-7/element
   from pi05_base (live weights would be ~1.2e-5, EMA ~8e-7), so the saved params are the EMA copy.
+  **Long runs (2026-12-24):** `cuda_async` was refused the step's 16 GB three times, after 530 to 3000
+  steps with 26-59 GB free, and never recovered. `run.py` now trains `pi05_excavator_rtc192` (smaller
+  step) with BFC, 60 % preallocated, and `stream_save.py` writes checkpoints in pieces: 5500 steps in
+  11 h without a stop, >= 17 GB free. The other configs still use `cuda_async`.
   Full resumable saves (`OPENPI_SAVE_OPT_STATE=1`, ~53 GB host copy) are still too big.
 - **Two Sparks** (ConnectX-7 link) give room for both, but only with sharding; plain DDP keeps a
   full copy per box. GR00T already trains through DeepSpeed (ZeRO-2 default, ZeRO-3 available);

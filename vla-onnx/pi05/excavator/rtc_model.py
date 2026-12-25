@@ -143,6 +143,26 @@ def prefix_mask(delay: jax.Array, horizon: int) -> jax.Array:
     return jnp.arange(horizon)[None, :] < delay[:, None]
 
 
+DARK_GAIN, DARK_NOISE = (0.1, 0.7), 0.3
+
+
+def darken(rng: jax.Array, images: dict[str, jax.Array], share: float) -> dict[str, jax.Array]:
+    """A `share` of the samples as in a dark room: all cameras at 0.1 to 0.7 of their brightness, with the grain
+    of a camera short of light (sigma up to 0.3 * sqrt(grey value)). OpenPI's ColorJitter only reaches 0.7. The
+    pictures are in [-1, 1]; black bars stay black, the grain is the same in the three colour channels."""
+    pick, level, strength, *grain = jax.random.split(rng, 3 + len(images))
+    one = (next(iter(images.values())).shape[0], 1, 1, 1)
+    dark = jax.random.bernoulli(pick, share, one)
+    gain = jnp.exp(jax.random.uniform(level, one, minval=np.log(DARK_GAIN[0]), maxval=np.log(DARK_GAIN[1])))
+    amount = jax.random.uniform(strength, one, maxval=DARK_NOISE)
+    out = {}
+    for key, (name, image) in zip(grain, images.items(), strict=True):
+        grey = jnp.maximum(image + 1, 0) * 127.5 * gain
+        grey = grey + jax.random.normal(key, (*image.shape[:3], 1)) * amount * jnp.sqrt(grey)
+        out[name] = jnp.where(dark, jnp.clip(grey, 0, 255) / 127.5 - 1, image)
+    return out
+
+
 @dataclasses.dataclass(frozen=True)
 class Pi0RTCConfig(pi0_config.Pi0Config):
     rtc_max_delay: int = 20  # rows; >= the runtime's largest committed prefix (latency x fps)
@@ -151,6 +171,7 @@ class Pi0RTCConfig(pi0_config.Pi0Config):
     vision_remat: str = "nothing_saveable"
     language_remat: str = "nothing_saveable"
     image_token_rows: tuple[int, int] | None = None  # None: all 16 rows of patches, as stock
+    dark_share: float = 0.0  # share of the training samples shown as in a dark room, see darken()
 
     def __post_init__(self):
         super().__post_init__()
@@ -177,6 +198,7 @@ class Pi0RTC(_pi0.Pi0):
         self.rtc_delay_dist = config.rtc_delay_dist
         self.used_images = config.used_images
         self.image_token_rows = config.image_token_rows
+        self.dark_share = config.dark_share
 
     def embed_prefix(self, obs):
         if self.used_images is not None:
@@ -220,6 +242,9 @@ class Pi0RTC(_pi0.Pi0):
         observation = _model.preprocess_observation(
             preprocess_rng, observation, train=train, image_keys=self.used_images or _model.IMAGE_KEYS
         )
+        if train and self.dark_share:
+            dark_rng = jax.random.fold_in(preprocess_rng, 1)
+            observation = observation.replace(images=darken(dark_rng, observation.images, self.dark_share))
 
         b, h = actions.shape[0], actions.shape[1]
         noise = jax.random.normal(noise_rng, actions.shape)
