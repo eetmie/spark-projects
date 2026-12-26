@@ -202,6 +202,20 @@ def hide(rng: jax.Array, images: dict[str, jax.Array], camera: str, camera_share
             map_name: jnp.where(draw > 1 - map_share, -1.0, images[map_name])}
 
 
+STATE_WORD, STATE_END = 3040, 235289  # tokens "State" and ";" of the prompt "..., State: 131 87 200;\nAction: "
+
+
+def hide_joints(rng: jax.Array, tokens: jax.Array, mask: jax.Array, delay: jax.Array, share: float):
+    """In `share` of the samples the prompt is masked where the joint angles stand, so the plan has to come from the
+    pictures; half of these have no committed rows either, which show the running motion. Returns (mask, delay)."""
+    draw = jax.random.uniform(rng, (tokens.shape[0], 1))
+    place = jnp.arange(tokens.shape[1])[None]
+    first = jnp.argmax(tokens == STATE_WORD, axis=1)[:, None] + 2  # after the word and its colon
+    end = jnp.argmax(tokens == STATE_END, axis=1)[:, None]
+    hidden = (draw < share) & (place >= first) & (place < end)
+    return mask & ~hidden, jnp.where(draw[:, 0] < share / 2, 0, delay)
+
+
 @dataclasses.dataclass(frozen=True)
 class Pi0RTCConfig(pi0_config.Pi0Config):
     rtc_max_delay: int = 20  # rows; >= the runtime's largest committed prefix (latency x fps)
@@ -214,6 +228,7 @@ class Pi0RTCConfig(pi0_config.Pi0Config):
     map_image: str | None = None  # this picture is a height map, not a camera: change_map() instead of OpenPI's changes
     camera_hidden: float = 0.0  # with map_image: share of the samples with the camera covered, see hide()
     map_hidden: float = 0.0  # with map_image: share of the samples without the map
+    joints_hidden: float = 0.0  # share of the training samples without the joint angles, see hide_joints()
 
     def __post_init__(self):
         super().__post_init__()
@@ -246,6 +261,7 @@ class Pi0RTC(_pi0.Pi0):
         self.image_token_rows = config.image_token_rows
         self.dark_share = config.dark_share
         self.map_image, self.camera_hidden, self.map_hidden = config.map_image, config.camera_hidden, config.map_hidden
+        self.joints_hidden = config.joints_hidden
 
     def embed_prefix(self, obs):
         if self.used_images is not None:
@@ -304,6 +320,10 @@ class Pi0RTC(_pi0.Pi0):
         noise = jax.random.normal(noise_rng, actions.shape)
         time = jax.random.beta(time_rng, 1.5, 1, (b,)) * 0.999 + 0.001
         delay = sample_delay(delay_rng, b, self.rtc_max_delay, self.rtc_delay_dist)
+        if train and self.joints_hidden:
+            prompt_mask, delay = hide_joints(jax.random.fold_in(preprocess_rng, 4), observation.tokenized_prompt,
+                                             observation.tokenized_prompt_mask, delay, self.joints_hidden)
+            observation = observation.replace(tokenized_prompt_mask=prompt_mask)
         prefix = prefix_mask(delay, h)
         row_time = jnp.where(prefix, CLEAN_TIME, time[:, None])  # [B, H]
         t = row_time[..., None]

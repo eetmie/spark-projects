@@ -260,3 +260,32 @@ def test_map_only_changed_in_training(model):
     loss = [[m.compute_loss(jax.random.key(42), obs, act, train=t) for t in (False, True)] for m in (plain, mapped)]
     np.testing.assert_array_equal(loss[0][0], loss[1][0])
     assert not np.array_equal(loss[0][1], loss[1][1])
+
+
+def test_hide_joints():
+    from openpi.models.tokenizer import PaligemmaTokenizer
+
+    tokenizer, b = PaligemmaTokenizer(48), 400
+    angles = [np.array(a) for a in ([-2.0, 0.99, 0.5], [0.0, 0.0, 0.0])]
+    tokens, mask = (np.stack(x) for x in zip(*(tokenizer.tokenize("scoop the sand and dump it into the container", a)
+                                               for a in angles * (b // 2))))
+    delay = jnp.full(b, 7)
+    kept, new_delay = rtc_model.hide_joints(jax.random.key(0), jnp.asarray(tokens), jnp.asarray(mask), delay, 0.25)
+    kept, new_delay = np.asarray(kept), np.asarray(new_delay)
+    changed = (kept != mask).any(1)
+    assert 0.18 < changed.mean() < 0.32
+    assert set(new_delay) == {0, 7} and (new_delay[~changed] == 7).all() and 0.3 < (new_delay[changed] == 0).mean() < 0.7
+    for i in np.flatnonzero(changed)[:20]:  # what is left reads as if no angles had been given, whichever they were
+        text = tokenizer._tokenizer.decode([int(x) for x in tokens[i][kept[i]]])
+        assert text.strip() == "Task: scoop the sand and dump it into the container, State:;\nAction:"
+
+
+def test_hidden_joints_do_not_reach_the_plan(model):
+    obs, act = batch_like_ours()
+    prompt = obs.tokenized_prompt.at[:, 2].set(rtc_model.STATE_WORD).at[:, 7].set(rtc_model.STATE_END)
+    here, there = (obs.replace(tokenized_prompt=prompt.at[:, 4:7].set(jnp.array(x))) for x in ([5, 6, 7], [8, 9, 10]))
+    blind = with_settings(model, joints_hidden=1.0)
+    loss = lambda m, o, t: np.asarray(m.compute_loss(jax.random.key(51), o, act, train=t))
+    np.testing.assert_array_equal(loss(blind, here, True), loss(blind, there, True))
+    assert not np.array_equal(loss(model, here, True), loss(model, there, True))
+    np.testing.assert_array_equal(loss(blind, here, False), loss(model, here, False))
