@@ -6,7 +6,7 @@ Listens on this computer only (reach it with ssh -L) and keeps no state. Request
 int32 seed, float32 prefix[20, 4] (commands of the d committed rows), then a PNG with the arm picture above the cabin
 picture (224 x 336). Reply: float32 commands[50, 4], not clipped. --check: error on recorded frames, then exit.
 """
-import argparse, io, os, sys, time
+import argparse, io, json, os, sys, time
 from multiprocessing.connection import Listener, wait
 from pathlib import Path
 
@@ -16,6 +16,7 @@ import config  # noqa: E402
 
 config.register()
 import jax, jax.numpy as jnp, numpy as np  # noqa: E402, E401
+from flax import traverse_util  # noqa: E402
 from PIL import Image  # noqa: E402
 from openpi.models import model as _model  # noqa: E402
 from openpi.policies import policy_config  # noqa: E402
@@ -31,6 +32,20 @@ p.add_argument("--check")
 p.add_argument("--config", default="pi05_excavator_rtc192")
 a = p.parse_args()
 cfg = _config.get_config(a.config)
+whole = _model.restore_params
+
+
+def restore_params(path, *, dtype=None, **more):
+    """Also reads a step as the training saves it (params_npy/, see stream_save.py), one array at a time: converting it first
+    needs 27 GB, too much beside a training."""
+    pieces = Path(path).with_name("params_npy")
+    if not pieces.exists():
+        return whole(path, dtype=dtype, **more)
+    return traverse_util.unflatten_dict({tuple(e["path"]): jnp.asarray(np.load(pieces / e["file"], mmap_mode="r").astype(dtype))
+                                         for e in json.loads((pieces / "index.json").read_text())})
+
+
+_model.restore_params = restore_params
 policy = policy_config.create_trained_policy(cfg, a.checkpoint)
 q = normalize.load(a.checkpoint / "assets" / cfg.data.repo_id)["actions"]
 q01, q99 = np.asarray(q.q01)[:4], np.asarray(q.q99)[:4]

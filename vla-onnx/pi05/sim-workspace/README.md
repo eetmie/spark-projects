@@ -15,7 +15,11 @@ mkdir -p ~/pi05-sim && cp -r env.sh scripts dashboard ~/pi05-sim/
 | `pc_encode.sh NAME` | on the simulator PC: shrink a recording and send it to the Spark |
 | `new_set.sh RECORDING SHORT` | arrived episodes to a training set and a held-out set |
 | `long_run.sh DATASET EXP` | train; start it in tmux: `tmux -L pi05 new-session -d -s EXP "bash ~/pi05-sim/scripts/long_run.sh DATASET EXP"` |
+| `sim26.sh START [flags]` | the 20,000-step run on the varied set, from checkpoint START; goes on by itself after a crash |
+| `carry_on.sh SET EXP DONE TOTAL` | take up a run that stopped, from its newest checkpoint |
 | `stop_run.sh EXP [now]` | end after the next checkpoint, or at once |
+| `pi05_serve.sh DATASET CONFIG EXP/STEP PORT` | answer the simulator's requests, from a converted or an unconverted checkpoint |
+| `use_check.py CHECKPOINT VAL N OUT.json` | how much a plan depends on each picture and on the joint angles |
 | `export_run.sh DATASET EXP STEP BUNDLE` | checkpoint to a checked bundle |
 | `dashboard.sh start\|stop\|status` | training curves |
 

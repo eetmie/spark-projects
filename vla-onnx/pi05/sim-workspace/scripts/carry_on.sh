@@ -4,7 +4,7 @@
 # Checkpoints hold no optimizer state, so every part starts with a 200-step warm-up to the rate the first plan
 # (warm-up 500, cosine to TOTAL) has at that step, and another seed, so the pictures come in a new order.
 # `stop_run.sh EXPb` (the running part) ends it after the next checkpoint; to end it at once, end its tmux session first.
-# Env: HELDOUT_DATASET; SRC (another checkpoint folder to start from, DONE is still its step in the first plan) and
+# Env: HELDOUT_DATASET; EXTRA (more train flags); SAVE (steps between checkpoints); SRC (another checkpoint folder to start from, DONE is still its step in the first plan) and
 # PARTS (letters not used yet), to take up a run whose parts b, c... exist already.
 # Log: ~/pi05-sim/logs/carry-EXP.log; the last line names the final checkpoint.
 source ~/pi05-sim/env.sh
@@ -22,7 +22,7 @@ for part in ${PARTS:-b c d e f g h}; do
     # with 26-59 GB free, after 530 to 3000 steps, and never recovered (24.12.2026).
     XLA_PYTHON_CLIENT_ALLOCATOR=bfc XLA_PYTHON_CLIENT_PREALLOCATE=true XLA_PYTHON_CLIENT_MEM_FRACTION=${FRACTION:-0.60} \
         STEPS=$LEFT "$P/scripts/long_run.sh" "$SET" "$NEW" --weight-loader.params-path "$SRC/params" \
-        --lr-schedule.warmup-steps $((LEFT < 400 ? LEFT / 2 : 200)) --lr-schedule.peak-lr "$LR" --save-interval 500 --keep-period 500 --seed $((42 + DONE))
+        --lr-schedule.warmup-steps $((LEFT < 400 ? LEFT / 2 : 200)) --lr-schedule.peak-lr "$LR" --save-interval ${SAVE:-1000} --keep-period ${SAVE:-1000} --seed $((42 + DONE)) ${EXTRA:-}
     CODE=$?; LAST=$(ls "$K/$NEW" 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tail -1)
     say "$NEW ended with $CODE, newest checkpoint ${LAST:-none}"
     if [[ -n $LAST ]]; then SRC=$K/$NEW/$LAST DONE=$((DONE + LAST)) EMPTY=0; else EMPTY=$((EMPTY + 1)); fi
